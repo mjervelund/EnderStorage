@@ -9,6 +9,10 @@ import codechicken.enderstorage.manager.EnderStorageManager;
 import codechicken.enderstorage.network.EnderStorageNetwork;
 import codechicken.lib.inventory.InventoryUtils;
 import codechicken.lib.util.ArrayUtils;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.MapCodec;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
@@ -18,8 +22,16 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.world.level.storage.ValueOutput;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class EnderItemStorage extends AbstractEnderStorage implements Container {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(EnderItemStorage.class);
+    private static final MapCodec<CompoundTag> RAW_ENTRY = MapCodec.assumeMapUnsafe(CompoundTag.CODEC);
 
     public static final StorageType<EnderItemStorage> TYPE = new StorageType<>("item");
 
@@ -28,6 +40,8 @@ public class EnderItemStorage extends AbstractEnderStorage implements Container 
     private int size;
     private ItemStack[] items;
     private int open;
+    //Saved entries that can't be read (item of a removed mod, broken data, ...). They are written back as they were.
+    private final List<CompoundTag> unreadable = new ArrayList<>();
 
     public EnderItemStorage(EnderStorageManager manager, Frequency freq) {
         super(manager, freq);
@@ -37,9 +51,55 @@ public class EnderItemStorage extends AbstractEnderStorage implements Container 
 
     @Override
     public void loadFromTag(ValueInput input) {
-        size = input.getIntOr("size", 0);
+        List<CompoundTag> entries = input.listOrEmpty("Items", CompoundTag.CODEC).stream().toList();
+        size = Math.clamp(input.getIntOr("size", 0), 0, sizes.length - 1);
+        //A lost or wrong size must not cost the stacks in the higher slots.
+        for (CompoundTag entry : entries) {
+            int slot = entry.getIntOr("Slot", -1);
+            while (size < sizes.length - 1 && slot >= sizes[size] && slot < sizes[sizes.length - 1]) size++;
+        }
         empty();
-        InventoryUtils.readItemStacksFromInput(input, items);
+        unreadable.clear();
+        var ops = input.lookup().createSerializationContext(NbtOps.INSTANCE);
+        List<ItemStack> homeless = new ArrayList<>();
+        List<CompoundTag> homelessEntries = new ArrayList<>();
+        String firstError = null;
+        for (CompoundTag entry : entries) {
+            DataResult<ItemStack> result = ItemStack.CODEC.parse(ops, entry.getCompoundOrEmpty("Item"));
+            int quantity = entry.getIntOr("Quantity", 0);
+            if (result.isError() || quantity <= 0) {
+                if (firstError == null) {
+                    firstError = result.error().map(DataResult.Error::message).orElse("no quantity");
+                }
+                unreadable.add(entry);
+                continue;
+            }
+            ItemStack stack = result.getOrThrow().copyWithCount(quantity);
+            int slot = entry.getIntOr("Slot", -1);
+            if (slot >= 0 && slot < items.length && items[slot].isEmpty()) {
+                items[slot] = stack;
+            } else {
+                homeless.add(stack);
+                homelessEntries.add(entry);
+            }
+        }
+        //Readable stacks without a usable slot go to the first free one, once all others have theirs.
+        int free = 0;
+        for (int i = 0; i < homeless.size(); i++) {
+            while (free < items.length && !items[free].isEmpty()) free++;
+            if (free < items.length) {
+                items[free] = homeless.get(i);
+            } else {
+                if (firstError == null) {
+                    firstError = "no free slot";
+                }
+                unreadable.add(homelessEntries.get(i));
+            }
+        }
+        if (!unreadable.isEmpty()) {
+            LOGGER.error("EnderStorage: {} of {} stacks of ender chest {} can't be read; they are kept in the save, the others are loaded. First: {}: {}",
+                    unreadable.size(), entries.size(), freq, unreadable.getFirst(), firstError);
+        }
         if (size != EnderStorageConfig.storageSize) {
             alignSize();
         }
@@ -52,7 +112,20 @@ public class EnderItemStorage extends AbstractEnderStorage implements Container 
         }
         output.putByte("size", (byte) size);
 
-        InventoryUtils.writeItemStacksToOutput(output, items);
+        //The unreadable entries come first: a version that doesn't know them reads them as empty slots, which the stacks after them fill again.
+        var children = output.childrenList("Items");
+        for (CompoundTag entry : unreadable) {
+            children.addChild().store(RAW_ENTRY, entry);
+        }
+        for (int i = 0; i < items.length; i++) {
+            ItemStack stack = items[i];
+            if (stack.isEmpty()) continue;
+
+            var child = children.addChild();
+            child.putInt("Slot", i);
+            child.store("Item", ItemStack.CODEC, stack.copyWithCount(1));
+            child.putInt("Quantity", Math.min(stack.getCount(), 64));
+        }
     }
 
     private void alignSize() {
